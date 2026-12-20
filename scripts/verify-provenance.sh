@@ -11,10 +11,15 @@ set -euo pipefail
 #   2. Install scripts  – preinstall / install / postinstall, including the
 #                         implicit node-gyp build.  Blocks when one is added or
 #                         its command changes.
-#   3. New dependencies – packages the new version pulls in that the previous
-#                         one did not.  Blocks, because nothing here vets them.
+#   3. New packages     – packages that were not part of the dependency tree
+#                         before.  Blocks: this is new code from a new source.
 #   4. Release age      – days since publication.  Informational unless
 #                         MIN_RELEASE_AGE_DAYS is set.
+#
+# Checked are the dependencies Dependabot names plus every package version the
+# pull request adds to a lockfile (from lockfile-changes.sh), so transitive
+# updates get the same scrutiny as the bump itself.  Without a lockfile, new
+# packages are detected from the manifests of the named dependencies instead.
 #
 # The script fails closed: a dependency that cannot be looked up, resolved or
 # compared is reported as "fail", never as "pass".
@@ -28,6 +33,9 @@ set -euo pipefail
 #   PACKAGE_ECOSYSTEM         – e.g. "npm_and_yarn" (from fetch-metadata)
 #
 # Optional env vars:
+#   LOCKFILE_STATUS           – none | analysed | error   (from lockfile-changes.sh)
+#   LOCKFILE_DETAIL           – Explanation for "error"   (from lockfile-changes.sh)
+#   LOCKFILE_CHANGES_JSON     – Added package versions    (from lockfile-changes.sh)
 #   MIN_RELEASE_AGE_DAYS      – Block versions published fewer days ago (default 0 = off)
 #
 # Outputs (via $GITHUB_OUTPUT):
@@ -65,25 +73,75 @@ for tool in curl jq; do
   command -v "$tool" > /dev/null || die "'${tool}' is required for the supply-chain check"
 done
 
-# One compact JSON object per dependency.  Fields are pulled out with jq
-# instead of splitting on a delimiter: `read` collapses consecutive tabs, which
-# would shift a previous version into the place of a missing new version.
-DEP_ROWS=$(jq -c '.[] | {name: (.dependencyName // "" | tostring),
-                         version: (.newVersion // "" | tostring),
-                         prev: (.prevVersion // "" | tostring)}' \
-  <<< "${UPDATED_DEPENDENCIES_JSON:-}" 2> /dev/null || true)
+LOCKFILE_STATUS="${LOCKFILE_STATUS:-none}"
+LOCKFILE_CHANGES="[]"
+if [[ "$LOCKFILE_STATUS" == "analysed" ]]; then
+  LOCKFILE_CHANGES=$(jq -c 'if type == "array" then . else error("not a list") end' \
+    <<< "${LOCKFILE_CHANGES_JSON:-}" 2> /dev/null) || LOCKFILE_STATUS="error"
+fi
+
+# One compact JSON object per package to check: the dependencies Dependabot
+# names first, then whatever else the lockfile gained.  Fields are pulled out
+# with jq instead of splitting on a delimiter: `read` collapses consecutive
+# tabs, which would shift a previous version into the place of a missing new
+# version.
+DEP_ROWS=$(jq -c --argjson lock "$LOCKFILE_CHANGES" '
+  def text: . // "" | tostring;
+  [.[] | {name: (.dependencyName | text), version: (.newVersion | text),
+          prev: (.prevVersion | text), origin: "direct"}] as $direct
+  | [$lock[] | {name: (.name | text), version: (.version | text), prev: (.prev | text),
+                source: (.source | text), new: (.new == true), origin: "lockfile"}] as $added
+  | ( $direct[] as $d
+      | ([$added[] | select(.name == $d.name and .version == $d.version)] | first) as $hit
+      | $d + {prev: (if $d.prev != "" then $d.prev else ($hit.prev // "") end),
+              source: ($hit.source // "registry"), new: ($hit.new // false)} ),
+    ( $added[] as $a
+      | select([$direct[] | select(.name == $a.name and .version == $a.version)] | length == 0)
+      | $a )' <<< "${UPDATED_DEPENDENCIES_JSON:-}" 2> /dev/null || true)
 
 WORKDIR=$(mktemp -d)
 trap 'rm -rf "$WORKDIR"' EXIT
 
 # fetch URL FILE — print the HTTP status ("000" when the request itself failed).
+# Each URL is requested once; the status is kept next to the body.
 fetch() {
   local status
-  status=$(curl --silent --proto '=https' --tlsv1.2 \
-    --connect-timeout 10 --max-time 90 --retry 2 --retry-connrefused \
-    --max-filesize 268435456 -H 'Accept: application/json' \
-    --output "$2" --write-out '%{http_code}' "$1" 2> /dev/null) || status="000"
-  printf '%s' "$status"
+  [[ -n "$1" && -n "$2" ]] || { printf '000'; return 0; }
+  if [[ ! -f "$2.status" ]]; then
+    status=$(curl --silent --proto '=https' --tlsv1.2 \
+      --connect-timeout 10 --max-time 90 --retry 2 --retry-connrefused \
+      --max-filesize 268435456 -H 'Accept: application/json' \
+      --output "$2" --write-out '%{http_code}' "$1" 2> /dev/null) || status="000"
+    printf '%s' "$status" > "$2.status"
+  fi
+  cat "$2.status"
+}
+export -f fetch
+
+packument_url() { printf '%s/%s' "$REGISTRY" "${1//\//%2F}"; }
+packument_file() { printf '%s/packument-%s' "$WORKDIR" "${1//\//%2F}"; }
+attestation_url() { printf '%s/-/npm/v1/attestations/%s@%s' "$REGISTRY" "${1//\//%2F}" "$2"; }
+attestation_file() { printf '%s/attestation-%s@%s' "$WORKDIR" "${1//\//%2F}" "$2"; }
+
+# A lockfile bump can touch a hundred packages, so the registry responses are
+# downloaded up front, a few at a time.  Only names and versions that pass the
+# checks below are requested.
+prefetch() {
+  local row name version prev
+  while IFS= read -r row; do
+    [[ -z "$row" ]] && continue
+    name=$(jq -r '.name' <<< "$row")
+    version=$(jq -r '.version' <<< "$row")
+    prev=$(jq -r '.prev' <<< "$row")
+    [[ "$name" =~ $NAME_RE && ${#name} -le 214 && "$version" =~ $VERSION_RE ]] || continue
+    [[ "$(jq -r '.source' <<< "$row")" == "registry" ]] || continue
+    printf '%s %s\n' "$(packument_url "$name")" "$(packument_file "$name")"
+    printf '%s %s\n' "$(attestation_url "$name" "$version")" "$(attestation_file "$name" "$version")"
+    if [[ "$prev" =~ $VERSION_RE && "$prev" != "$version" ]]; then
+      printf '%s %s\n' "$(attestation_url "$name" "$prev")" "$(attestation_file "$name" "$prev")"
+    fi
+  done <<< "$DEP_ROWS" | LC_ALL=C sort -u \
+    | xargs -r -P 8 -L 1 bash -c 'fetch "$1" "$2" > /dev/null' _ || true
 }
 
 # provenance_source FILE — print the repository named by the SLSA provenance in
@@ -105,13 +163,14 @@ provenance_source() {
     ] | first // "none"' "$1" 2> /dev/null || echo "unknown"
 }
 
-# attestation_state NAME_ENCODED VERSION FILE — print "none", "error" or the
-# provenance source of that release.
+# attestation_state NAME VERSION — print "none", "error" or the provenance
+# source of that release.
 attestation_state() {
-  local status
-  status=$(fetch "${REGISTRY}/-/npm/v1/attestations/${1}@${2}" "$3")
+  local status file
+  file=$(attestation_file "$1" "$2")
+  status=$(fetch "$(attestation_url "$1" "$2")" "$file")
   case "$status" in
-    200) provenance_source "$3" ;;
+    200) provenance_source "$file" ;;
     404) echo "none" ;;
     *)   echo "error" ;;
   esac
@@ -157,10 +216,15 @@ RESULT="pass"      # overall: pass → warn → fail
 REPORT_ROWS=""
 ISSUES=""
 TOTAL=0
+DIRECT_TOTAL=0
+TRANSITIVE_TOTAL=0
+TRANSITIVE_NO_PROVENANCE=0
 PROVENANCE_OK=0
+ROW_BLOCKED=false
 
 block() {
   RESULT="fail"
+  ROW_BLOCKED=true
   ISSUES+="- ${1}"$'\n'
   echo "  🚫 ${1}"
 }
@@ -171,32 +235,58 @@ caution() {
   echo "  ⚠️ ${1}"
 }
 
+# add_row CELLS — the bump itself is always listed; a transitive package only
+# when something about it blocks, so a large lockfile diff stays readable.
+add_row() {
+  if [[ "$ORIGIN" == "direct" ]]; then
+    REPORT_ROWS+="| ${1} |"$'\n'
+  elif [[ "$ROW_BLOCKED" == "true" ]]; then
+    REPORT_ROWS+="| ${1/ | / _(transitive)_ | } |"$'\n'
+  fi
+}
+
+prefetch
+
 while IFS= read -r row; do
   [[ -z "$row" ]] && continue
   TOTAL=$((TOTAL + 1))
+  ROW_BLOCKED=false
 
   dep=$(jq -r '.name' <<< "$row")
   VERSION=$(jq -r '.version' <<< "$row")
   PREV_VERSION=$(jq -r '.prev' <<< "$row")
+  ORIGIN=$(jq -r '.origin' <<< "$row")
+  SOURCE=$(jq -r '.source' <<< "$row")
+  IS_NEW=$(jq -r '.new' <<< "$row")
+  if [[ "$ORIGIN" == "direct" ]]; then
+    DIRECT_TOTAL=$((DIRECT_TOTAL + 1))
+  else
+    TRANSITIVE_TOTAL=$((TRANSITIVE_TOTAL + 1))
+  fi
 
   # Names and versions end up in registry URLs, the workflow log and the
   # Markdown report, so anything that is not a plain npm name / semver version
   # is rejected before it is used or echoed.
   if ! [[ "$dep" =~ $NAME_RE ]] || [[ ${#dep} -gt 214 ]]; then
-    block "Dependency #${TOTAL}: not a valid npm package name — checks did not run"
-    REPORT_ROWS+="| _(invalid name)_ | - | 🚫 Not checked | - | - | - |"$'\n'
+    block "Package #${TOTAL}: not a valid npm package name — checks did not run"
+    add_row "_(invalid name)_ | - | 🚫 Not checked | - | - | -"
     continue
   fi
-  echo "── Checking: ${dep} ──"
+  echo "── Checking: ${dep} (${ORIGIN}) ──"
 
+  if [[ "$SOURCE" != "registry" ]]; then
+    block "\`${dep}\`: the lockfile resolves it from somewhere other than the npm registry (git, URL or another registry) — checks did not run"
+    add_row "\`${dep}\` | - | 🚫 Not checked | - | - | -"
+    continue
+  fi
   if [[ -z "$VERSION" ]]; then
     block "\`${dep}\`: could not determine the version this PR installs — checks did not run"
-    REPORT_ROWS+="| \`${dep}\` | - | 🚫 Not checked | - | - | - |"$'\n'
+    add_row "\`${dep}\` | - | 🚫 Not checked | - | - | -"
     continue
   fi
   if ! [[ "$VERSION" =~ $VERSION_RE ]]; then
     block "\`${dep}\`: target is not a plain registry version (git or URL dependency?) — checks did not run"
-    REPORT_ROWS+="| \`${dep}\` | - | 🚫 Not checked | - | - | - |"$'\n'
+    add_row "\`${dep}\` | - | 🚫 Not checked | - | - | -"
     continue
   fi
   # A previous version we cannot use means "nothing to compare against", which
@@ -207,16 +297,15 @@ while IFS= read -r row; do
   echo "  Version: ${PREV_VERSION:-unknown} -> ${VERSION}"
 
   # ── Registry metadata for both versions ──
-  PKG_ENCODED="${dep//\//%2F}"
-  PACKUMENT="${WORKDIR}/packument.json"
-  STATUS=$(fetch "${REGISTRY}/${PKG_ENCODED}" "$PACKUMENT")
+  PACKUMENT=$(packument_file "$dep")
+  STATUS=$(fetch "$(packument_url "$dep")" "$PACKUMENT")
   if [[ "$STATUS" != "200" ]]; then
     if [[ "$STATUS" == "404" ]]; then
       block "\`${dep}\`: not found on the public npm registry (private or unpublished package?) — checks did not run"
     else
       block "\`${dep}\`: npm registry lookup failed (HTTP ${STATUS}) — checks did not run"
     fi
-    REPORT_ROWS+="| \`${dep}\` | ${VERSION} | 🚫 Not checked | - | - | - |"$'\n'
+    add_row "\`${dep}\` | ${VERSION} | 🚫 Not checked | - | - | -"
     continue
   fi
 
@@ -224,7 +313,7 @@ while IFS= read -r row; do
     "$PACKUMENT_FILTER" "$PACKUMENT" 2> /dev/null || true)
   if [[ -z "$INFO" || "$(jq -r '.name_ok and .found' <<< "$INFO")" != "true" ]]; then
     block "\`${dep}@${VERSION}\`: this version is not on the public npm registry — checks did not run"
-    REPORT_ROWS+="| \`${dep}\` | ${VERSION} | 🚫 Not checked | - | - | - |"$'\n'
+    add_row "\`${dep}\` | ${VERSION} | 🚫 Not checked | - | - | -"
     continue
   fi
   PREV_FOUND=$(jq -r '.prev_found' <<< "$INFO")
@@ -234,10 +323,10 @@ while IFS= read -r row; do
   fi
 
   # ── 1. Provenance ──
-  NEW_SOURCE=$(attestation_state "$PKG_ENCODED" "$VERSION" "${WORKDIR}/attestations.json")
+  NEW_SOURCE=$(attestation_state "$dep" "$VERSION")
   OLD_SOURCE="none"
   if [[ -n "$PREV_VERSION" ]]; then
-    OLD_SOURCE=$(attestation_state "$PKG_ENCODED" "$PREV_VERSION" "${WORKDIR}/attestations-prev.json")
+    OLD_SOURCE=$(attestation_state "$dep" "$PREV_VERSION")
   fi
 
   case "$NEW_SOURCE" in
@@ -252,9 +341,16 @@ while IFS= read -r row; do
       elif [[ "$OLD_SOURCE" != "none" ]]; then
         PROV_LABEL="🚫 Dropped"
         block "\`${dep}@${VERSION}\`: no provenance, but ${PREV_VERSION} was published with it — the release did not come from the usual pipeline"
-      else
+      elif [[ "$ORIGIN" == "direct" ]]; then
         PROV_LABEL="⚠️ Not found"
         caution "\`${dep}@${VERSION}\`: no provenance attestation"
+      else
+        # Most packages have no provenance yet; count transitive ones instead
+        # of listing each.
+        PROV_LABEL="⚠️ Not found"
+        TRANSITIVE_NO_PROVENANCE=$((TRANSITIVE_NO_PROVENANCE + 1))
+        [[ "$RESULT" == "pass" ]] && RESULT="warn"
+        echo "  ⚠️ No provenance attestation"
       fi
       ;;
     *)
@@ -300,19 +396,30 @@ while IFS= read -r row; do
     echo "  ✅ No install scripts"
   fi
 
-  # ── 3. Newly introduced dependencies ──
-  NEW_DEP_COUNT=$(jq -r '(.new_deps | length) + .new_deps_odd' <<< "$INFO")
-  if [[ -z "$PREV_VERSION" ]]; then
-    DEPS_LABEL="n/a"
-  elif [[ "$NEW_DEP_COUNT" -gt 0 ]]; then
-    NEW_DEP_LIST=$(jq -r '(.new_deps[:5] | map("`" + . + "`") | join(", "))
-      + (if ((.new_deps | length) + .new_deps_odd) > 5
-         then " and \((.new_deps | length) + .new_deps_odd - 5) more" else "" end)' <<< "$INFO")
-    DEPS_LABEL="🚫 ${NEW_DEP_COUNT} new"
-    block "\`${dep}@${VERSION}\`: pulls in ${NEW_DEP_COUNT} package(s) that ${PREV_VERSION} did not depend on (${NEW_DEP_LIST}) — these were not checked"
+  # ── 3. New packages ──
+  if [[ "$LOCKFILE_STATUS" == "analysed" ]]; then
+    # The lockfile says exactly which packages are new to the tree.
+    if [[ "$IS_NEW" == "true" ]]; then
+      NEW_LABEL="🚫 New package"
+      block "\`${dep}@${VERSION}\`: this package was not in the dependency tree before"
+    else
+      NEW_LABEL="✅ No"
+    fi
   else
-    DEPS_LABEL="✅ None"
-    echo "  ✅ No new dependencies"
+    # No lockfile to go by: compare the dependency lists of the two versions.
+    NEW_DEP_COUNT=$(jq -r '(.new_deps | length) + .new_deps_odd' <<< "$INFO")
+    if [[ -z "$PREV_VERSION" ]]; then
+      NEW_LABEL="n/a"
+    elif [[ "$NEW_DEP_COUNT" -gt 0 ]]; then
+      NEW_DEP_LIST=$(jq -r '(.new_deps[:5] | map("`" + . + "`") | join(", "))
+        + (if ((.new_deps | length) + .new_deps_odd) > 5
+           then " and \((.new_deps | length) + .new_deps_odd - 5) more" else "" end)' <<< "$INFO")
+      NEW_LABEL="🚫 ${NEW_DEP_COUNT} new"
+      block "\`${dep}@${VERSION}\`: pulls in ${NEW_DEP_COUNT} package(s) that ${PREV_VERSION} did not depend on (${NEW_DEP_LIST}) — these were not checked"
+    else
+      NEW_LABEL="✅ None"
+      echo "  ✅ No new dependencies"
+    fi
   fi
 
   # ── 4. Release age ──
@@ -332,23 +439,49 @@ while IFS= read -r row; do
     fi
   fi
 
-  REPORT_ROWS+="| \`${dep}\` | ${VERSION} | ${PROV_LABEL} | ${SCRIPTS_LABEL} | ${DEPS_LABEL} | ${AGE_LABEL} |"$'\n'
+  add_row "\`${dep}\` | ${VERSION} | ${PROV_LABEL} | ${SCRIPTS_LABEL} | ${NEW_LABEL} | ${AGE_LABEL}"
 done <<< "$DEP_ROWS"
 
 # Dependabot metadata with no dependencies in it is an anomaly, not a pass.
-if [[ "$TOTAL" -eq 0 ]]; then
+if [[ "$DIRECT_TOTAL" -eq 0 ]]; then
   echo "::warning::No dependency metadata found — treating the update as unverified"
   finish "fail" "🚫 Supply-chain check could not run: the pull request metadata lists no dependencies."
 fi
 
+# ── Lockfile coverage ──
+ROW_BLOCKED=false
+case "$LOCKFILE_STATUS" in
+  analysed)
+    COVERAGE="Lockfile: ${TRANSITIVE_TOTAL} further package version(s) added by this PR were checked"
+    if [[ "$TRANSITIVE_NO_PROVENANCE" -gt 0 ]]; then
+      COVERAGE+=" (${TRANSITIVE_NO_PROVENANCE} without provenance)"
+    fi
+    COVERAGE+="; only those with blocking findings are listed."
+    ;;
+  none)
+    COVERAGE="Lockfile: none changed — only the dependencies named by Dependabot were checked."
+    ;;
+  error)
+    DETAIL="${LOCKFILE_DETAIL:-}"
+    [[ "$DETAIL" =~ ^[A-Za-z0-9\ .,:_/@+\(\)\`-]{1,200}$ ]] || DETAIL="lockfile changes could not be analysed"
+    block "Lockfile: ${DETAIL} — transitive updates were not checked"
+    COVERAGE="Lockfile: **not analysed**."
+    ;;
+  *)
+    block "Lockfile: analysis did not report a usable status — transitive updates were not checked"
+    COVERAGE="Lockfile: **not analysed**."
+    ;;
+esac
+
 echo "══════════════════"
-echo "Result: ${RESULT} (${PROVENANCE_OK}/${TOTAL} with provenance)"
+echo "Result: ${RESULT} (${TOTAL} checked, ${PROVENANCE_OK} with provenance)"
 
 # ── Build full markdown report ──
 REPORT="### 🔍 Supply Chain Trust Check"$'\n'$'\n'
-REPORT+="| Package | Version | Provenance | Install scripts | New dependencies | Published |"$'\n'
-REPORT+="|---------|---------|------------|-----------------|------------------|-----------|"$'\n'
+REPORT+="| Package | Version | Provenance | Install scripts | New packages | Published |"$'\n'
+REPORT+="|---------|---------|------------|-----------------|--------------|-----------|"$'\n'
 REPORT+="${REPORT_ROWS}"$'\n'
+REPORT+="${COVERAGE}"$'\n'$'\n'
 
 case "$RESULT" in
   pass)

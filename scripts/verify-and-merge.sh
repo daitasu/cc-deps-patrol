@@ -15,6 +15,7 @@ set -euo pipefail
 # Optional env vars:
 #   ALLOW_UNVERIFIED_MERGE – "true" to merge when the check could not run
 #                            (result "skip", e.g. a non-npm ecosystem)
+#   WAIT_FOR_REQUIRED_CHECKS – "true" to merge through GitHub auto-merge
 
 # shellcheck source=scripts/lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
@@ -34,7 +35,6 @@ case "$RESULT" in
     echo "✅ Supply-chain check passed — approving and merging"
     approve_pr "🤖 Supply-chain check passed — auto-approved by cc-deps-patrol."
     merge_pr
-    set_output "merged" "true"
     ;;
   warn)
     echo "⚠️ Supply-chain check has warnings — approving with report and merging"
@@ -42,7 +42,6 @@ case "$RESULT" in
 
 ${REPORT}"
     merge_pr
-    set_output "merged" "true"
     ;;
   skip)
     echo "⚠️ Supply-chain check did not run — merging because allow-unverified-merge is enabled"
@@ -50,7 +49,6 @@ ${REPORT}"
 
 ${REPORT}"
     merge_pr
-    set_output "merged" "true"
     ;;
   unverified)
     echo "🚫 Supply-chain check did not run — skipping merge"

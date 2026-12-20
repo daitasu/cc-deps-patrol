@@ -47,8 +47,33 @@ approve_pr() {
 
 # merge_pr — merge only if the head is still the commit that was checked.  If
 # anything was pushed to the branch in the meantime GitHub rejects the merge.
+#
+# With WAIT_FOR_REQUIRED_CHECKS=true the merge goes through GitHub auto-merge:
+# a pull request that is not yet mergeable is merged by GitHub once the
+# branch's required checks pass.  Sets the "merged" output to "true", or to
+# "pending" when the merge was handed to GitHub.
 merge_pr() {
-  gh pr merge "$PR_NUMBER" --repo "$GH_REPO" --merge --match-head-commit "$HEAD_SHA"
+  local args=(--merge --match-head-commit "$HEAD_SHA")
+  if [[ "${WAIT_FOR_REQUIRED_CHECKS:-false}" != "true" ]]; then
+    gh pr merge "$PR_NUMBER" --repo "$GH_REPO" "${args[@]}"
+    echo "✅ PR merged"
+    set_output "merged" "true"
+    return
+  fi
+
+  gh pr merge "$PR_NUMBER" --repo "$GH_REPO" "${args[@]}" --auto
+  if [[ "$(gh api "repos/${GH_REPO}/pulls/${PR_NUMBER}" --jq '.merged' 2> /dev/null || true)" == "true" ]]; then
+    echo "✅ PR merged"
+    set_output "merged" "true"
+  else
+    echo "⏳ Auto-merge enabled — GitHub merges the PR once required checks pass"
+    set_output "merged" "pending"
+  fi
+}
+
+# disable_auto_merge — withdraw a pending GitHub auto-merge.
+disable_auto_merge() {
+  gh pr merge "$PR_NUMBER" --repo "$GH_REPO" --disable-auto
 }
 
 # comment_pr BODY — the body goes through stdin so it is never parsed as flags.

@@ -18,16 +18,18 @@ Before any strategy runs, the action confirms that the pull request is an untouc
 
 ### Supply-chain trust check
 
-`verify-and-merge`, `review-and-merge`, and `review-only` run an automated check against the public npm registry. Each signal is read for the exact version the PR bumps to (including in grouped PRs) and compared with the version it replaces:
+`verify-and-merge`, `review-and-merge`, and `review-only` run an automated check against the public npm registry. It covers every package version the PR would newly install: the dependencies Dependabot names **and** every other entry the PR adds to a lockfile (transitive updates), read from `package-lock.json` / `npm-shrinkwrap.json`, `yarn.lock` (classic and berry) and `pnpm-lock.yaml`. Each signal is read for the exact new version and compared with the version it replaces:
 
 | Signal | Blocks the merge when | Otherwise |
 |---|---|---|
 | **Provenance** | the previous version had a provenance attestation and the new one does not, or the attested source repository changed | missing on both versions → warning only (adoption is still growing) |
 | **Install scripts** | a `preinstall` / `install` / `postinstall` script (or an implicit `node-gyp` build) is added, or its command changed | unchanged scripts are listed |
-| **New dependencies** | the new version depends on packages the previous one did not — those packages are not checked | — |
+| **New packages** | the lockfile gains a package that was not in the dependency tree at all, or resolves a package from somewhere other than the npm registry (git, URL, another registry). Without a lockfile change: the new version declares dependencies the previous one did not | — |
 | **Release age** | the version is younger than `min-release-age-days` (off by default) | age is reported |
 
-The check **fails closed**: a dependency whose version cannot be resolved, that is not on the public registry (private packages, git/URL dependencies), or whose registry lookup fails is reported as `fail`, never as `pass`.
+The check **fails closed**: a dependency whose version cannot be resolved, that is not on the public registry (private packages, git/URL dependencies), or whose registry lookup fails is reported as `fail`, never as `pass`. The same goes for a changed lockfile that cannot be downloaded or parsed, or that adds more than 300 package versions in one PR.
+
+Only dependencies named by Dependabot and transitive packages with a blocking finding are listed in the PR comment; the comment states how many further packages were checked.
 
 For ecosystems other than npm the check cannot run and reports `skip`. `verify-and-merge` then leaves the PR for manual review unless you set `allow-unverified-merge: true`.
 
@@ -92,6 +94,27 @@ jobs:
 ```
 
 The AI review has no step-level timeout, so keep `timeout-minutes` on the job.
+
+### Wait for CI before merging
+
+By default the action merges as soon as its own checks pass. If branch protection requires status checks that are still running, that merge is rejected and the run fails. With `wait-for-required-checks: true` the merge is handed to [GitHub auto-merge](https://docs.github.com/en/pull-requests/collaborating-with-pull-requests/incorporating-changes-from-a-pull-request/automatically-merging-a-pull-request) instead: GitHub merges the PR once the required checks pass, and the `merged` output is `pending`.
+
+```yaml
+on:
+  pull_request_target:
+    types: [opened, reopened, ready_for_review, synchronize]
+# ...
+      - uses: daitasu/cc-deps-patrol@v1
+        with:
+          github-token: ${{ steps.app-token.outputs.token }}
+          wait-for-required-checks: true
+```
+
+This needs some setup, because a pending auto-merge outlives the run that requested it:
+
+- Enable **Allow auto-merge** in the repository settings, and make your CI a **required status check** on the base branch. GitHub only waits for required checks — without any, the PR merges at once.
+- Keep `synchronize` in the trigger types. Every run starts by withdrawing a pending auto-merge and only re-arms it after the pull request has passed all checks again, so a commit pushed to the branch afterwards is not merged unreviewed.
+- If the branch requires reviews, turn on **Dismiss stale pull request approvals when new commits are pushed**. That closes the short window between a push and the next run.
 
 ### Supply-chain verified auto-merge
 
@@ -169,6 +192,7 @@ The action runs once when the PR is opened, so a PR blocked for being too new is
 | `review-language` | No | `en` | Language for AI review comments (`en`, `ja`, etc.) |
 | `allow-unverified-merge` | No | `false` | Let `verify-and-merge` merge updates the supply-chain check cannot cover (non-npm ecosystems) |
 | `min-release-age-days` | No | `0` | Fail the supply-chain check for npm versions published fewer than this many days ago (`0` = report only) |
+| `wait-for-required-checks` | No | `false` | Merge through GitHub auto-merge so the PR is merged once required status checks pass — see [Wait for CI before merging](#wait-for-ci-before-merging) |
 | `reviewer-login` | No | `""` | Deprecated and ignored — the AI reviewer no longer submits reviews itself |
 
 ## Outputs
@@ -178,14 +202,14 @@ The action runs once when the PR is opened, so a PR blocked for being too new is
 | `strategy` | The strategy that was applied |
 | `update-type` | The semver update level (`patch`, `minor`, `major`) |
 | `provenance-result` | Supply-chain check result: `pass`, `warn`, `fail`, or `skip` |
-| `merged` | `true` when this run merged the pull request |
+| `merged` | `true` when this run merged the pull request, `pending` when the merge was handed to GitHub auto-merge |
 
 ## Required Permissions
 
 ### `github-token` (GitHub App or PAT)
 
-- **Pull requests**: Read & Write (comment, approve)
-- **Contents**: Read & Write (merge PRs)
+- **Pull requests**: Read & Write (comment, approve, enable auto-merge)
+- **Contents**: Read & Write (read lockfiles, merge PRs)
 
 This is the only token that writes. It is never given to the AI reviewer.
 
@@ -211,19 +235,22 @@ This action approves and merges code with a privileged token in a `pull_request_
 
 - **Only genuine Dependabot changes are merged.** Every commit must be authored by `dependabot[bot]`, committed through GitHub and carry a verified signature. `dependabot/fetch-metadata` checks only the first commit; without this, a collaborator could push a commit to a Dependabot branch and have it approved and merged past required reviews.
 - **What was checked is what gets merged.** Approvals name the verified commit and merges use `--match-head-commit`.
-- **The AI reviewer cannot act.** PR bodies and diffs contain upstream release notes — text controlled by whoever published the package, which may try to instruct the model. The reviewer can run two fixed read-only commands (`gh pr view`, `gh pr diff` for this PR), cannot edit, post, approve, merge or browse the web, and does not load Claude settings from the repository. It returns a verdict; a separate step applies it.
+- **The AI reviewer cannot act.** PR bodies and diffs contain upstream release notes — text controlled by whoever published the package, which may try to instruct the model. The reviewer can run two fixed read-only commands (`gh pr view`, `gh pr diff` for this PR), cannot edit, post, approve, merge or browse the web, and does not load Claude settings from the repository. It runs with an explicit permission mode in which nothing outside that list is allowed, and the action asks Claude Code to strip credentials from the environment of the commands it runs. It returns a verdict; a separate step applies it.
 - **An AI approval never overrides the supply-chain check.** `review-and-merge` does not merge when the check failed.
-- **Unverified is not verified.** Lookup failures, unresolved versions and unsupported ecosystems do not count as a pass.
+- **The lockfile is checked, not just the PR title.** Every package version a PR adds to a lockfile goes through the same checks as the dependency named by Dependabot.
+- **Unverified is not verified.** Lookup failures, unresolved versions, unreadable lockfiles and unsupported ecosystems do not count as a pass.
 
 **What it does not prove**
 
 - Provenance shows that a release was built by CI from a given repository. It does not show the code is safe: a compromised maintainer account or repository yields validly attested malicious releases. The registry's attestation is read over TLS; the Sigstore bundle is not re-verified here.
-- Only the dependencies named in the Dependabot metadata are checked. Other lockfile changes (transitive updates) and the contents of install scripts whose command line is unchanged are not.
+- The checks compare registry metadata. The contents of a package — including an install script whose command line is unchanged — are not inspected.
+- Lockfiles are read for what they add. Lockfile formats other than the ones listed above (for example `bun.lock`) are not analysed; for those, only the dependencies named by Dependabot are checked.
+- A package that is new to the dependency tree always blocks an automatic merge. That is deliberate — nothing is known about it yet — and means updates that pull in a new transitive package need a manual merge.
 - An AI review can be wrong or manipulated. Treat `review-and-merge` as a convenience on top of the deterministic checks, and keep `review-only` for anything you would not want merged unattended.
 
 **Recommended setup**
 
-- Protect the base branch. This action merges as soon as its own checks pass and does not wait for your CI.
+- Protect the base branch. By default this action merges as soon as its own checks pass; to merge only after your CI is green, use [`wait-for-required-checks`](#wait-for-ci-before-merging).
 - Give the reviewer a read-only token and keep `permissions:` minimal, as in the example above.
 - Never check out the pull request's head in the `pull_request_target` job.
 - Pin this action and the others in your workflow to commit SHAs.

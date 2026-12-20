@@ -65,6 +65,13 @@ inputs:
       0 (default) reports the age without enforcing it.
     required: false
     default: "0"
+  wait-for-required-checks:
+    description: >
+      Merge through GitHub auto-merge, so a PR that is not yet mergeable is merged by GitHub once the
+      branch's required status checks pass, instead of failing. Needs "Allow auto-merge" in the
+      repository settings and `synchronize` among the workflow's pull_request_target types.
+    required: false
+    default: "false"
 
 outputs:
   strategy:
@@ -77,7 +84,7 @@ outputs:
     description: "Supply-chain provenance check result: pass, warn, fail, or skip."
     value: ${{ steps.provenance.outputs.provenance-result }}
   merged:
-    description: "'true' when this run merged the pull request, 'false' when it decided not to."
+    description: "'true' when this run merged the pull request, 'pending' when it handed the merge to GitHub auto-merge, 'false' when it decided not to."
     value: ${{ steps.auto-merge.outputs.merged || steps.verify-and-merge.outputs.merged || steps.apply-review.outputs.merged || 'false' }}
 
 runs:
@@ -95,6 +102,7 @@ runs:
         GH_REPO: ${{ github.repository }}
         PR_NUMBER: ${{ github.event.pull_request.number }}
         HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        WAIT_FOR_REQUIRED_CHECKS: ${{ inputs.wait-for-required-checks }}
 
     # ── 2. Fetch Dependabot metadata ──
     - name: Fetch Dependabot metadata
@@ -121,8 +129,29 @@ runs:
         REVIEW_LANGUAGE: ${{ inputs.review-language }}
         ALLOW_UNVERIFIED_MERGE: ${{ inputs.allow-unverified-merge }}
         MIN_RELEASE_AGE_DAYS: ${{ inputs.min-release-age-days }}
+        WAIT_FOR_REQUIRED_CHECKS: ${{ inputs.wait-for-required-checks }}
 
-    # ── 4. Supply-chain trust check (for strategies that use it) ──
+    # ── 4a. Lockfile changes (for strategies that use the supply-chain check) ──
+    # Dependabot names the dependencies it bumps; the lockfile decides what is
+    # installed.  This lists every package version the PR adds to a lockfile.
+    - name: "Collect lockfile changes"
+      id: lockfile
+      if: >-
+        steps.determine.outputs.strategy == 'verify-and-merge' ||
+        steps.determine.outputs.strategy == 'review-and-merge' ||
+        steps.determine.outputs.strategy == 'review-only'
+      shell: bash
+      run: bash "$ACTION_PATH/scripts/lockfile-changes.sh"
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        GH_TOKEN: ${{ inputs.github-token }}
+        GH_REPO: ${{ github.repository }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        PACKAGE_ECOSYSTEM: ${{ steps.fetch-metadata.outputs.package-ecosystem }}
+
+    # ── 4b. Supply-chain trust check ──
     # Talks to the public npm registry only and holds no token.
     - name: "Verify package provenance"
       id: provenance
@@ -136,6 +165,9 @@ runs:
         ACTION_PATH: ${{ github.action_path }}
         UPDATED_DEPENDENCIES_JSON: ${{ steps.fetch-metadata.outputs.updated-dependencies-json }}
         PACKAGE_ECOSYSTEM: ${{ steps.fetch-metadata.outputs.package-ecosystem }}
+        LOCKFILE_STATUS: ${{ steps.lockfile.outputs.lockfile-status }}
+        LOCKFILE_DETAIL: ${{ steps.lockfile.outputs.lockfile-detail }}
+        LOCKFILE_CHANGES_JSON: ${{ steps.lockfile.outputs.lockfile-changes }}
         MIN_RELEASE_AGE_DAYS: ${{ inputs.min-release-age-days }}
 
     # ── 5a. auto-merge: approve + merge immediately ──
@@ -150,6 +182,7 @@ runs:
         GH_REPO: ${{ github.repository }}
         PR_NUMBER: ${{ github.event.pull_request.number }}
         HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        WAIT_FOR_REQUIRED_CHECKS: ${{ inputs.wait-for-required-checks }}
 
     # ── 5b. verify-and-merge: merge if the supply-chain check allows ──
     - name: "Verify-and-merge: merge or report"
@@ -163,6 +196,7 @@ runs:
         GH_REPO: ${{ github.repository }}
         PR_NUMBER: ${{ github.event.pull_request.number }}
         HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        WAIT_FOR_REQUIRED_CHECKS: ${{ inputs.wait-for-required-checks }}
         PROVENANCE_RESULT: ${{ steps.provenance.outputs.provenance-result }}
         PROVENANCE_REPORT: ${{ steps.provenance.outputs.provenance-report }}
         ALLOW_UNVERIFIED_MERGE: ${{ inputs.allow-unverified-merge }}
@@ -173,13 +207,18 @@ runs:
     # way to act on what it reads: it may run two fixed read-only commands,
     # cannot edit, post, approve or browse, ignores in-repo Claude settings
     # (which could widen its permissions), and returns a JSON verdict that the
-    # next step applies.
+    # next step applies.  `--permission-mode default` makes --allowedTools a
+    # strict list: anything it does not name is denied rather than reviewed.
     - name: "AI review (read-only)"
       id: ai-review
       if: >-
         steps.determine.outputs.strategy == 'review-and-merge' ||
         steps.determine.outputs.strategy == 'review-only'
-      uses: anthropics/claude-code-action@6062f3709600659be5e47fcddf2cf76993c235c2 # v1.0.76
+      uses: anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1.0.298
+      env:
+        # Ask Claude Code to strip API keys and tokens from the environment of
+        # the commands it runs (best effort).
+        CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "1"
       with:
         allowed_bots: "dependabot"
         anthropic_api_key: ${{ inputs.anthropic-api-key }}
@@ -187,6 +226,7 @@ runs:
         claude_args: |
           --model ${{ inputs.claude-model }}
           --max-turns 30
+          --permission-mode default
           --setting-sources user
           --allowedTools "Bash(gh pr diff ${{ github.event.pull_request.number }}),Bash(gh pr view ${{ github.event.pull_request.number }}),Bash(gh pr view ${{ github.event.pull_request.number }} --comments)"
           --disallowedTools "Edit,MultiEdit,Write,NotebookEdit,WebFetch,WebSearch"
@@ -208,7 +248,7 @@ runs:
           1. Run `gh pr view ${{ github.event.pull_request.number }}` to read the PR summary.
           2. Run `gh pr diff ${{ github.event.pull_request.number }}` to read the diff.
           3. Review against these criteria:
-             - The supply-chain check above: missing or dropped provenance, new or changed install scripts, newly added dependencies and very recent releases all raise the risk
+             - The supply-chain check above: missing or dropped provenance, a changed provenance source, new or changed install scripts, packages new to the dependency tree and very recent releases all raise the risk
              - Breaking changes in the CHANGELOG / release notes, and whether this repository is affected
              - Dependency version constraint conflicts
              - Whether the lockfile changes match the stated update (unexpected packages, registries or URLs)
@@ -232,6 +272,7 @@ runs:
         GH_REPO: ${{ github.repository }}
         PR_NUMBER: ${{ github.event.pull_request.number }}
         HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        WAIT_FOR_REQUIRED_CHECKS: ${{ inputs.wait-for-required-checks }}
         STRATEGY: ${{ steps.determine.outputs.strategy }}
         REVIEW_JSON: ${{ steps.ai-review.outputs.structured_output }}
         PROVENANCE_RESULT: ${{ steps.provenance.outputs.provenance-result }}

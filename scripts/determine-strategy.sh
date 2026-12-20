@@ -14,7 +14,8 @@ set -euo pipefail
 #
 # Optional env vars (validated here because they are later placed on a command
 # line or in a prompt):
-#   CLAUDE_MODEL, REVIEW_LANGUAGE, ALLOW_UNVERIFIED_MERGE, MIN_RELEASE_AGE_DAYS
+#   CLAUDE_MODEL, REVIEW_LANGUAGE, ALLOW_UNVERIFIED_MERGE, MIN_RELEASE_AGE_DAYS,
+#   WAIT_FOR_REQUIRED_CHECKS
 #
 # Outputs (via $GITHUB_OUTPUT):
 #   strategy    - The resolved strategy name
@@ -49,6 +50,8 @@ validate_strategy "major-strategy" "${MAJOR_STRATEGY:-}"
   || die "Invalid review-language: expected a language code or name such as 'en' or 'ja'"
 [[ "${ALLOW_UNVERIFIED_MERGE:-false}" =~ ^(true|false)$ ]] \
   || die "Invalid allow-unverified-merge: expected 'true' or 'false'"
+[[ "${WAIT_FOR_REQUIRED_CHECKS:-false}" =~ ^(true|false)$ ]] \
+  || die "Invalid wait-for-required-checks: expected 'true' or 'false'"
 [[ "${MIN_RELEASE_AGE_DAYS:-0}" =~ ^[0-9]{1,4}$ ]] \
   || die "Invalid min-release-age-days: expected a whole number of days"
 

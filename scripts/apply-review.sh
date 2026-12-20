@@ -16,6 +16,9 @@ set -euo pipefail
 #   STRATEGY            – review-and-merge | review-only
 #   REVIEW_JSON         – Reviewer output: {"verdict": "approve"|"concerns", "comment": "..."}
 #   PROVENANCE_RESULT   – pass | warn | fail | skip (from verify-provenance.sh)
+#
+# Optional env vars:
+#   WAIT_FOR_REQUIRED_CHECKS – "true" to merge through GitHub auto-merge
 
 # shellcheck source=scripts/lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
@@ -82,7 +85,6 @@ ${COMMENT}
 
 ${COMMENT}"
       merge_pr
-      set_output "merged" "true"
     fi
     ;;
   *)

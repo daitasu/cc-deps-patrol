@@ -8,6 +8,9 @@ set -euo pipefail
 #   GH_REPO    - owner/name of the repository
 #   PR_NUMBER  - Pull request number
 #   HEAD_SHA   - Head commit verified by verify-pr.sh; the only commit merged
+#
+# Optional env vars:
+#   WAIT_FOR_REQUIRED_CHECKS - "true" to merge through GitHub auto-merge
 
 # shellcheck source=scripts/lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
@@ -19,7 +22,5 @@ approve_pr "🤖 Auto-approved by cc-deps-patrol."
 echo "✅ PR approved"
 
 merge_pr
-echo "✅ PR merged"
-set_output "merged" "true"
 
 echo "::endgroup::"

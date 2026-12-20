@@ -16,6 +16,10 @@ export GH_TOKEN="test-token" GH_REPO="octo/repo" PR_NUMBER="7"
 export HEAD_SHA="1111111111111111111111111111111111111111"
 export GITHUB_OUTPUT="${TMP}/output" GH_LOG="${TMP}/gh.log" CURL_ROUTES="${TMP}/routes"
 export GH_FIXTURE_PR="${TMP}/pr.json" GH_FIXTURE_COMMITS="${TMP}/commits.json"
+export GH_FIXTURE_FILES="${TMP}/files.json" GH_FIXTURE_CONTENTS="${TMP}/contents"
+export BASE_SHA="4444444444444444444444444444444444444444"
+export GH_FIXTURE_MERGE_BASE="3333333333333333333333333333333333333333"
+FIXTURES="${ROOT}/tests/fixtures"
 
 PASSED=0
 FAILED=0
@@ -23,18 +27,25 @@ STATUS=0
 LOG=""
 
 # ── Harness ──
+# Scripts run in an empty directory, which must still be empty at the end.
+RUN_DIR="${TMP}/cwd"
+mkdir -p "$RUN_DIR"
+
 reset() {
   : > "$GITHUB_OUTPUT"
   : > "$GH_LOG"
   : > "$CURL_ROUTES"
   unset GH_WRITE_EXIT
+  rm -rf "${TMP}/contents"
+  mkdir -p "${TMP}/contents/${GH_FIXTURE_MERGE_BASE}" "${TMP}/contents/${HEAD_SHA}"
+  echo '[]' > "$GH_FIXTURE_FILES"
 }
 
 # run SCRIPT [VAR=value...] — run a script, capturing its exit status and log.
 run() {
   local script="$1"
   shift
-  LOG=$(env "$@" bash "${SCRIPTS}/${script}" 2>&1)
+  LOG=$(cd "$RUN_DIR" && env "$@" bash "${SCRIPTS}/${script}" 2>&1)
   STATUS=$?
 }
 
@@ -228,6 +239,215 @@ run verify-provenance.sh PACKAGE_ECOSYSTEM=github_actions UPDATED_DEPENDENCIES_J
 expect_eq "skips other ecosystems" "$(output provenance-result)" "skip"
 expect_has "says the update was not verified" "$(output provenance-report)" "**not** verified"
 
+# ── with lockfile changes ──
+lock_entry() { # NAME VERSION PREV SOURCE NEW
+  jq -nc --arg n "$1" --arg v "$2" --arg p "$3" --arg s "$4" --argjson new "$5" \
+    '{name: $n, version: $v, prev: $p, source: $s, new: $new}'
+}
+
+# lockfile_case CHANGES_JSON [ENV...] — pkg 1.0.0 → 1.0.1 is the bump and passes
+# on its own; "dep" is a transitive package whose registry data the caller routes.
+lockfile_case() {
+  local changes="$1"
+  shift
+  route "${REG}/pkg" 200 "$(packument pkg '{}' '{}')"
+  route "${REG}/-/npm/v1/attestations/pkg@1.0.0" 200 "$(provenance "$REPO_A")"
+  route "${REG}/-/npm/v1/attestations/pkg@1.0.1" 200 "$(provenance "$REPO_A")"
+  run verify-provenance.sh PACKAGE_ECOSYSTEM=npm_and_yarn LOCKFILE_STATUS=analysed \
+    LOCKFILE_CHANGES_JSON="$changes" UPDATED_DEPENDENCIES_JSON="$(deps_json pkg 1.0.0 1.0.1)" "$@"
+}
+
+reset
+route "${REG}/dep" 200 "$(packument dep '{}' '{}')"
+route "${REG}/-/npm/v1/attestations/dep@1.0.0" 200 "$(provenance "$REPO_A")"
+route "${REG}/-/npm/v1/attestations/dep@1.0.1" 200 "$(provenance "$REPO_A")"
+lockfile_case "[$(lock_entry dep 1.0.1 1.0.0 registry false)]"
+expect_eq "passes when a transitive update is clean" "$(output provenance-result)" "pass"
+expect_has "counts the transitive packages it checked" "$(output provenance-report)" "1 further package version(s)"
+expect_lacks "does not list clean transitive packages" "$(output provenance-report)" "\`dep\`"
+
+reset
+route "${REG}/dep" 200 "$(packument dep '{}' '{}')"
+route "${REG}/-/npm/v1/attestations/dep@1.0.0" 200 "$(provenance "$REPO_A")"
+lockfile_case "[$(lock_entry dep 1.0.1 1.0.0 registry false)]"
+expect_eq "fails when a transitive package drops provenance" "$(output provenance-result)" "fail"
+expect_has "lists the blocking transitive package" "$(output provenance-report)" "\`dep\` _(transitive)_"
+
+reset
+route "${REG}/dep" 200 "$(packument dep '{}' '{"scripts":{"postinstall":"x"}}')"
+lockfile_case "[$(lock_entry dep 1.0.1 1.0.0 registry false)]"
+expect_eq "fails when a transitive package gains an install script" "$(output provenance-result)" "fail"
+
+reset
+route "${REG}/dep" 200 "$(packument dep '{}' '{}')"
+lockfile_case "[$(lock_entry dep 1.0.1 "" registry true)]"
+expect_eq "fails when a package is new to the dependency tree" "$(output provenance-result)" "fail"
+expect_has "explains the new package" "$(output provenance-report)" "was not in the dependency tree before"
+
+reset
+lockfile_case "[$(lock_entry dep "https://evil.example/dep.tgz" "" other false)]"
+expect_eq "fails on a package resolved outside the registry" "$(output provenance-result)" "fail"
+expect_lacks "does not echo a non-registry reference" "$(output provenance-report)" "evil.example"
+
+reset
+route "${REG}/dep" 200 "$(packument dep '{}' '{}')"
+route "${REG}/-/npm/v1/attestations/dep@1.0.0" 200 "$(provenance "$REPO_A")"
+route "${REG}/-/npm/v1/attestations/dep@1.0.1" 200 "$(provenance "$REPO_A")"
+lockfile_case "[$(lock_entry dep 1.0.1 1.0.0 other false)]"
+expect_eq "fails on another registry even when the npm copy is clean" "$(output provenance-result)" "fail"
+expect_has "explains the non-registry source" "$(output provenance-report)" "somewhere other than the npm registry"
+
+reset
+route "${REG}/pkg" 200 "$(packument pkg '{"dependencies":{"a":"1"}}' '{"dependencies":{"a":"1","b":"1"}}')"
+route "${REG}/-/npm/v1/attestations/pkg@1.0.0" 200 "$(provenance "$REPO_A")"
+route "${REG}/-/npm/v1/attestations/pkg@1.0.1" 200 "$(provenance "$REPO_A")"
+run verify-provenance.sh PACKAGE_ECOSYSTEM=npm_and_yarn LOCKFILE_STATUS=analysed LOCKFILE_CHANGES_JSON="[]" \
+  UPDATED_DEPENDENCIES_JSON="$(deps_json pkg 1.0.0 1.0.1)"
+expect_eq "trusts the lockfile over manifests for what is new" "$(output provenance-result)" "pass"
+
+reset
+route "${REG}/pkg" 200 "$(packument pkg '{}' '{}')"
+route "${REG}/-/npm/v1/attestations/pkg@1.0.0" 200 "$(provenance "$REPO_A")"
+run verify-provenance.sh PACKAGE_ECOSYSTEM=npm_and_yarn LOCKFILE_STATUS=analysed \
+  LOCKFILE_CHANGES_JSON="[$(lock_entry pkg 1.0.1 1.0.0 registry false)]" \
+  UPDATED_DEPENDENCIES_JSON="$(deps_json pkg "" 1.0.1)"
+expect_eq "takes a missing previous version from the lockfile" "$(output provenance-result)" "fail"
+expect_has "detects dropped provenance through the lockfile's previous version" "$(output provenance-report)" "Dropped"
+
+reset
+lockfile_case "[]" LOCKFILE_STATUS=error LOCKFILE_DETAIL="could not parse \`pnpm-lock.yaml\`"
+expect_eq "fails when the lockfile could not be analysed" "$(output provenance-result)" "fail"
+expect_has "passes on why the lockfile was not analysed" "$(output provenance-report)" "could not parse"
+
+reset
+lockfile_case "[]" LOCKFILE_STATUS=error LOCKFILE_DETAIL=$'x\n| injected |'
+expect_lacks "does not echo an unexpected lockfile detail" "$(output provenance-report)" "injected"
+
+reset
+lockfile_case "not json"
+expect_eq "fails on unusable lockfile changes" "$(output provenance-result)" "fail"
+
+reset
+lockfile_case "[]" LOCKFILE_STATUS=something
+expect_eq "fails on an unknown lockfile status" "$(output provenance-result)" "fail"
+
+# ═══ lockfile-changes.sh ═══
+echo "lockfile-changes.sh"
+
+parse() { # LOCKFILE_NAME FILE
+  bash -c 'source "$1"; parse_lockfile "$2" "$3"' _ "${SCRIPTS}/lockfile-changes.sh" "$1" "$2" | LC_ALL=C sort -u
+}
+
+EXPECTED_PACKAGES=$(parse package-lock.json "${FIXTURES}/package-lock.json")
+expect_has "parses package-lock.json" "$EXPECTED_PACKAGES" $'chalk\t4.1.2\tregistry'
+expect_has "parses scoped packages" "$EXPECTED_PACKAGES" $'@babel/code-frame\t7.24.2\tregistry'
+expect_eq "finds every locked package" "$(wc -l <<< "$EXPECTED_PACKAGES" | tr -d ' ')" "18"
+for fixture in yarn-classic.lock:yarn.lock yarn-berry.lock:yarn.lock \
+  pnpm-v5.yaml:pnpm-lock.yaml pnpm-v6.yaml:pnpm-lock.yaml pnpm-v9.yaml:pnpm-lock.yaml; do
+  expect_eq "reads the same packages from ${fixture%%:*}" \
+    "$(parse "${fixture#*:}" "${FIXTURES}/${fixture%%:*}")" "$EXPECTED_PACKAGES"
+done
+
+cat > "${TMP}/odd-package-lock.json" << 'JSON'
+{"lockfileVersion": 3, "packages": {
+  "": {"name": "root"},
+  "node_modules/git-dep": {"version": "1.0.0", "resolved": "git+ssh://git@github.com/o/r.git#abc"},
+  "node_modules/mirror-dep": {"version": "1.0.0", "resolved": "https://npm.evil.example/mirror-dep-1.0.0.tgz"},
+  "node_modules/alias": {"name": "real-name", "version": "2.0.0", "resolved": "https://registry.npmjs.org/real-name/-/real-name-2.0.0.tgz"},
+  "node_modules/linked": {"resolved": "packages/linked", "link": true},
+  "packages/linked": {"version": "0.0.1"}}}
+JSON
+ODD=$(parse package-lock.json "${TMP}/odd-package-lock.json")
+expect_has "flags a git dependency in package-lock.json" "$ODD" $'git-dep\t1.0.0\tother'
+expect_has "flags another registry in package-lock.json" "$ODD" $'mirror-dep\t1.0.0\tother'
+expect_has "resolves an alias to the real package" "$ODD" $'real-name\t2.0.0\tregistry'
+expect_lacks "ignores workspace links" "$ODD" "linked"
+
+printf '%s\n' 'git-dep@github:o/r:' '  version "1.0.0"' '  resolved "https://codeload.github.com/o/r/tar.gz/abc"' > "${TMP}/odd-yarn.lock"
+expect_has "flags a git dependency in a classic yarn.lock" "$(parse yarn.lock "${TMP}/odd-yarn.lock")" $'git-dep\t1.0.0\tother'
+printf '%s\n' '__metadata:' '  version: 8' '' '"url-dep@https://evil.example/x.tgz":' '  version: 1.0.0' \
+  '  resolution: "url-dep@https://evil.example/x.tgz"' '' '"root@workspace:.":' '  version: 0.0.0-use.local' \
+  '  resolution: "root@workspace:."' > "${TMP}/odd-berry.lock"
+ODD=$(parse yarn.lock "${TMP}/odd-berry.lock")
+expect_has "flags a URL dependency in a berry yarn.lock" "$ODD" $'url-dep\t1.0.0\tother'
+expect_lacks "ignores the workspace itself" "$ODD" "root"
+printf '%s\n' "lockfileVersion: '9.0'" '' 'packages:' '' \
+  "  git-dep@https://codeload.github.com/o/r/tar.gz/abc:" '    resolution: {tarball: https://codeload.github.com/o/r/tar.gz/abc}' '' \
+  "  mirror-dep@1.0.0:" '    resolution: {integrity: sha512-x, tarball: https://npm.evil.example/mirror-dep-1.0.0.tgz}' '' \
+  'snapshots:' '' '  not-a-package@9.9.9: {}' > "${TMP}/odd-pnpm.yaml"
+ODD=$(parse pnpm-lock.yaml "${TMP}/odd-pnpm.yaml")
+expect_has "flags a git dependency in pnpm-lock.yaml" "$ODD" $'git-dep\thttps://codeload.github.com/o/r/tar.gz/abc\tother'
+expect_has "flags another registry in pnpm-lock.yaml" "$ODD" $'mirror-dep\t1.0.0\tother'
+expect_lacks "reads only the packages section of pnpm-lock.yaml" "$ODD" "not-a-package"
+
+files_fixture() { # NAME:STATUS...
+  local entry
+  for entry in "$@"; do
+    jq -nc --arg f "${entry%%:*}" --arg s "${entry#*:}" '{filename: $f, status: $s}'
+  done | jq -s '.' > "$GH_FIXTURE_FILES"
+}
+
+changes() { output lockfile-changes | jq -c "$1"; }
+
+reset
+files_fixture package.json:modified pnpm-lock.yaml:modified
+cp "${FIXTURES}/pnpm-v9.yaml" "${TMP}/contents/${GH_FIXTURE_MERGE_BASE}/pnpm-lock.yaml"
+sed -e 's/chalk@4\.1\.2/chalk@4.1.3/' \
+  -e $'s|^packages:$|packages:\\\n\\\n  brand-new@1.0.0:\\\n    resolution: {integrity: sha512-x}|' \
+  "${FIXTURES}/pnpm-v9.yaml" > "${TMP}/contents/${HEAD_SHA}/pnpm-lock.yaml"
+run lockfile-changes.sh PACKAGE_ECOSYSTEM=npm_and_yarn
+expect_eq "analyses a changed lockfile" "$(output lockfile-status)" "analysed"
+expect_eq "reports exactly the added package versions" "$(changes 'map(.name + "@" + .version) | sort | join(" ")')" '"brand-new@1.0.0 chalk@4.1.3"'
+expect_eq "finds the closest previous version" "$(changes '.[] | select(.name == "chalk") | .prev')" '"4.1.2"'
+expect_eq "does not call an updated package new" "$(changes '.[] | select(.name == "chalk") | .new')" "false"
+expect_eq "marks a package that was not locked before" "$(changes '.[] | select(.name == "brand-new") | [.new, .prev]')" '[true,""]'
+expect_has "reads the previous lockfile at the merge base" "$(gh_log)" "ref=${GH_FIXTURE_MERGE_BASE}"
+
+reset
+files_fixture apps/web/yarn.lock:added
+cp "${FIXTURES}/yarn-berry.lock" "${TMP}/contents/${HEAD_SHA}/apps/web/yarn.lock" 2> /dev/null \
+  || { mkdir -p "${TMP}/contents/${HEAD_SHA}/apps/web"; cp "${FIXTURES}/yarn-berry.lock" "${TMP}/contents/${HEAD_SHA}/apps/web/yarn.lock"; }
+run lockfile-changes.sh PACKAGE_ECOSYSTEM=npm_and_yarn
+expect_eq "treats every package of a new lockfile as new" "$(changes '[length, (map(select(.new)) | length)]')" "[18,18]"
+
+reset
+files_fixture package.json:modified README.md:modified
+run lockfile-changes.sh PACKAGE_ECOSYSTEM=npm_and_yarn
+expect_eq "reports when no lockfile changed" "$(output lockfile-status)" "none"
+
+reset
+run lockfile-changes.sh PACKAGE_ECOSYSTEM=github_actions
+expect_eq "does nothing for other ecosystems" "$(output lockfile-status)" "none"
+expect_eq "makes no API call for other ecosystems" "$(gh_log)" ""
+
+reset
+files_fixture pnpm-lock.yaml:modified
+cp "${FIXTURES}/pnpm-v9.yaml" "${TMP}/contents/${GH_FIXTURE_MERGE_BASE}/pnpm-lock.yaml"
+run lockfile-changes.sh PACKAGE_ECOSYSTEM=npm_and_yarn
+expect_eq "reports an error when a lockfile cannot be downloaded" "$(output lockfile-status)" "error"
+
+reset
+files_fixture pnpm-lock.yaml:modified
+cp "${FIXTURES}/pnpm-v9.yaml" "${TMP}/contents/${GH_FIXTURE_MERGE_BASE}/pnpm-lock.yaml"
+echo "this is not a lockfile" > "${TMP}/contents/${HEAD_SHA}/pnpm-lock.yaml"
+run lockfile-changes.sh PACKAGE_ECOSYSTEM=npm_and_yarn
+expect_eq "reports an error when a lockfile cannot be parsed" "$(output lockfile-status)" "error"
+expect_has "says which lockfile could not be parsed" "$(output lockfile-detail)" "could not parse"
+
+reset
+files_fixture package-lock.json:modified
+echo '{"lockfileVersion":3,"packages":{}}' > "${TMP}/contents/${GH_FIXTURE_MERGE_BASE}/package-lock.json"
+jq -n '{lockfileVersion: 3, packages: ([range(0; 301) | {key: "node_modules/p\(.)", value: {version: "1.0.0"}}] | from_entries)}' \
+  > "${TMP}/contents/${HEAD_SHA}/package-lock.json"
+run lockfile-changes.sh PACKAGE_ECOSYSTEM=npm_and_yarn
+expect_eq "refuses a lockfile change too large to verify" "$(output lockfile-status)" "error"
+expect_has "explains the size limit" "$(output lockfile-detail)" "too many"
+
+reset
+files_fixture pnpm-lock.yaml:modified
+run lockfile-changes.sh PACKAGE_ECOSYSTEM=npm_and_yarn GH_FIXTURE_MERGE_BASE=""
+expect_eq "reports an error without a merge base" "$(output lockfile-status)" "error"
+
 # ═══ verify-pr.sh ═══
 echo "verify-pr.sh"
 
@@ -287,6 +507,23 @@ reset; pr_fixture '.commits = 300'; commits_fixture "$GOOD_COMMIT"
 run verify-pr.sh
 expect_eq "rejects when not every commit could be listed" "$STATUS" "1"
 
+reset; pr_fixture '.auto_merge = {merge_method: "merge"}'; commits_fixture "$GOOD_COMMIT"
+run verify-pr.sh
+expect_lacks "leaves an existing auto-merge alone by default" "$(gh_log)" "--disable-auto"
+run verify-pr.sh WAIT_FOR_REQUIRED_CHECKS=true
+expect_has "withdraws an earlier auto-merge before re-checking" "$(gh_log)" "pr merge 7 --repo octo/repo --disable-auto"
+expect_eq "continues after withdrawing auto-merge" "$STATUS" "0"
+
+reset; pr_fixture '.auto_merge = {merge_method: "merge"} | .commits = 2'
+commits_fixture "$(commit "$OTHER_SHA" "dependabot[bot]" Bot web-flow true)" "$(commit "$HEAD_SHA" mallory User web-flow true)"
+run verify-pr.sh WAIT_FOR_REQUIRED_CHECKS=true
+expect_eq "rejects a foreign commit while auto-merge is pending" "$STATUS" "1"
+expect_has "leaves auto-merge withdrawn after a rejected check" "$(gh_log)" "--disable-auto"
+
+reset; pr_fixture '.user = {login: "mallory", type: "User"} | .auto_merge = {merge_method: "merge"}'; commits_fixture "$GOOD_COMMIT"
+run verify-pr.sh WAIT_FOR_REQUIRED_CHECKS=true
+expect_lacks "never touches auto-merge on a PR that is not Dependabot's" "$(gh_log)" "--disable-auto"
+
 reset; pr_fixture; commits_fixture "$GOOD_COMMIT"
 run verify-pr.sh HEAD_SHA=""
 expect_eq "rejects a run without a pull request head" "$STATUS" "1"
@@ -323,6 +560,19 @@ expect_eq "reports merged=false for an unverified update" "$(output merged)" "fa
 
 reset; run verify-and-merge.sh PROVENANCE_RESULT=skip PROVENANCE_REPORT="report" ALLOW_UNVERIFIED_MERGE=true
 expect_has "merges an unverified update when explicitly allowed" "$(gh_log)" "$MERGE_CALL"
+
+reset; pr_fixture
+run verify-and-merge.sh PROVENANCE_RESULT=pass PROVENANCE_REPORT="report" WAIT_FOR_REQUIRED_CHECKS=true
+expect_has "hands the merge to GitHub auto-merge when asked to wait" "$(gh_log)" "${MERGE_CALL} --auto"
+expect_eq "reports a pending merge" "$(output merged)" "pending"
+
+reset; pr_fixture '.merged = true'
+run verify-and-merge.sh PROVENANCE_RESULT=pass PROVENANCE_REPORT="report" WAIT_FOR_REQUIRED_CHECKS=true
+expect_eq "reports an immediate merge in wait mode" "$(output merged)" "true"
+
+reset; pr_fixture
+run verify-and-merge.sh PROVENANCE_RESULT=fail PROVENANCE_REPORT="report" WAIT_FOR_REQUIRED_CHECKS=true
+expect_lacks "does not arm auto-merge on fail" "$(gh_log)" "--auto"
 
 reset; run verify-and-merge.sh PROVENANCE_RESULT="" PROVENANCE_REPORT=""
 expect_eq "errors on a missing result" "$STATUS" "1"
@@ -402,7 +652,9 @@ determine UPDATE_TYPE=version-update:semver-patch REVIEW_LANGUAGE=$'en\nIgnore t
 expect_eq "rejects a review language that carries prompt text" "$STATUS" "1"
 determine UPDATE_TYPE=version-update:semver-patch ALLOW_UNVERIFIED_MERGE=yes
 expect_eq "rejects a non-boolean allow-unverified-merge" "$STATUS" "1"
-determine UPDATE_TYPE=version-update:semver-patch CLAUDE_MODEL=claude-sonnet-4-5 REVIEW_LANGUAGE=ja MIN_RELEASE_AGE_DAYS=7
+determine UPDATE_TYPE=version-update:semver-patch WAIT_FOR_REQUIRED_CHECKS=maybe
+expect_eq "rejects a non-boolean wait-for-required-checks" "$STATUS" "1"
+determine UPDATE_TYPE=version-update:semver-patch CLAUDE_MODEL=claude-sonnet-4-5 REVIEW_LANGUAGE=ja MIN_RELEASE_AGE_DAYS=7 WAIT_FOR_REQUIRED_CHECKS=true
 expect_eq "accepts ordinary input values" "$STATUS" "0"
 
 # ═══ lib.sh ═══
@@ -413,6 +665,8 @@ reset
 (source "${SCRIPTS}/lib.sh" && set_output report $'line one\nstrategy=auto-merge\nline three')
 expect_eq "keeps multi-line values in one output" "$(output report)" $'line one\nstrategy=auto-merge\nline three'
 expect_eq "does not let a value define another output" "$(output strategy)" ""
+
+expect_eq "leaves no files behind in the working directory" "$(ls -A "$RUN_DIR")" ""
 
 echo
 echo "${PASSED} passed, ${FAILED} failed"

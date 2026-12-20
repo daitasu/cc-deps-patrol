@@ -15,6 +15,9 @@ set -euo pipefail
 #   GH_REPO    - owner/name of the repository
 #   PR_NUMBER  - Pull request number            (from the event payload)
 #   HEAD_SHA   - Pull request head commit SHA   (from the event payload)
+#
+# Optional env vars:
+#   WAIT_FOR_REQUIRED_CHECKS - "true" when merges go through GitHub auto-merge
 
 # shellcheck source=scripts/lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
@@ -34,6 +37,14 @@ pr_field() { jq -r "$1" <<< "$PR_JSON"; }
 
 [[ "$(pr_field '.user.login')" == "$DEPENDABOT_LOGIN" && "$(pr_field '.user.type')" == "Bot" ]] \
   || die "Pull request #${PR_NUMBER} was not opened by Dependabot — refusing to proceed"
+
+# An auto-merge armed by an earlier run was granted for an earlier state of the
+# pull request.  Withdraw it before anything else is checked, so GitHub cannot
+# merge this head unless this run approves it too.
+if [[ "${WAIT_FOR_REQUIRED_CHECKS:-false}" == "true" && "$(pr_field '.auto_merge != null')" == "true" ]]; then
+  echo "Withdrawing the auto-merge enabled by an earlier run"
+  disable_auto_merge || die "Could not withdraw the pending auto-merge of pull request #${PR_NUMBER}"
+fi
 
 [[ "$(pr_field '.head.repo.full_name // ""')" == "$(pr_field '.base.repo.full_name')" ]] \
   || die "Pull request #${PR_NUMBER} comes from a fork — refusing to proceed"
