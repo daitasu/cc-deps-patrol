@@ -1,20 +1,28 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Determine the automerge strategy based on the Dependabot update type
-# and user-configured strategies for each semver level.
+# Validate the action inputs and determine the strategy from the Dependabot
+# update type and the strategies configured for each semver level.
 #
 # Required env vars:
 #   UPDATE_TYPE       - Dependabot update type (e.g. "version-update:semver-patch")
 #   PATCH_STRATEGY    - Strategy for patch updates
 #   MINOR_STRATEGY    - Strategy for minor updates
 #   MAJOR_STRATEGY    - Strategy for major updates
-#   ANTHROPIC_API_KEY   - Anthropic API key (validated when review strategy is selected)
-#   CLAUDE_GITHUB_TOKEN - GitHub token for Claude Code Action (validated when review strategy is selected)
+#   HAS_ANTHROPIC_API_KEY   - "true" when an Anthropic API key was provided
+#   HAS_CLAUDE_GITHUB_TOKEN - "true" when a token for Claude Code Action was provided
+#
+# Optional env vars (validated here because they are later placed on a command
+# line or in a prompt):
+#   CLAUDE_MODEL, REVIEW_LANGUAGE, ALLOW_UNVERIFIED_MERGE, MIN_RELEASE_AGE_DAYS,
+#   WAIT_FOR_REQUIRED_CHECKS
 #
 # Outputs (via $GITHUB_OUTPUT):
 #   strategy    - The resolved strategy name
 #   update-type - The semver level (patch, minor, major)
+
+# shellcheck source=scripts/lib.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
 VALID_STRATEGIES=("auto-merge" "verify-and-merge" "review-and-merge" "review-only" "none")
 
@@ -26,15 +34,28 @@ validate_strategy() {
       return 0
     fi
   done
-  echo "::error::Invalid ${name}: '${value}'. Must be one of: ${VALID_STRATEGIES[*]}"
-  exit 1
+  die "Invalid ${name}. Must be one of: ${VALID_STRATEGIES[*]}"
 }
 
-validate_strategy "patch-strategy" "$PATCH_STRATEGY"
-validate_strategy "minor-strategy" "$MINOR_STRATEGY"
-validate_strategy "major-strategy" "$MAJOR_STRATEGY"
+validate_strategy "patch-strategy" "${PATCH_STRATEGY:-}"
+validate_strategy "minor-strategy" "${MINOR_STRATEGY:-}"
+validate_strategy "major-strategy" "${MAJOR_STRATEGY:-}"
 
-case "$UPDATE_TYPE" in
+# claude-model is spliced into the reviewer's command line and review-language
+# into its prompt.  Restricting both to plain identifiers keeps a value that is
+# wired to something untrusted from adding CLI flags or prompt text.
+[[ "${CLAUDE_MODEL:-sonnet}" =~ ^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,99}$ ]] \
+  || die "Invalid claude-model: expected a model name or alias such as 'sonnet'"
+[[ "${REVIEW_LANGUAGE:-en}" =~ ^[A-Za-z][A-Za-z0-9_-]{0,31}$ ]] \
+  || die "Invalid review-language: expected a language code or name such as 'en' or 'ja'"
+[[ "${ALLOW_UNVERIFIED_MERGE:-false}" =~ ^(true|false)$ ]] \
+  || die "Invalid allow-unverified-merge: expected 'true' or 'false'"
+[[ "${WAIT_FOR_REQUIRED_CHECKS:-false}" =~ ^(true|false)$ ]] \
+  || die "Invalid wait-for-required-checks: expected 'true' or 'false'"
+[[ "${MIN_RELEASE_AGE_DAYS:-0}" =~ ^[0-9]{1,4}$ ]] \
+  || die "Invalid min-release-age-days: expected a whole number of days"
+
+case "${UPDATE_TYPE:-}" in
   version-update:semver-patch)
     STRATEGY="$PATCH_STRATEGY"
     SEMVER_LEVEL="patch"
@@ -44,23 +65,22 @@ case "$UPDATE_TYPE" in
     SEMVER_LEVEL="minor"
     ;;
   *)
+    # Major, and anything Dependabot did not classify: use the strictest level.
     STRATEGY="$MAJOR_STRATEGY"
     SEMVER_LEVEL="major"
     ;;
 esac
 
 if [[ "$STRATEGY" == "review-and-merge" || "$STRATEGY" == "review-only" ]]; then
-  if [[ -z "${ANTHROPIC_API_KEY:-}" ]]; then
-    echo "::error::anthropic-api-key is required when using '${STRATEGY}' strategy"
-    exit 1
+  if [[ "${HAS_ANTHROPIC_API_KEY:-false}" != "true" ]]; then
+    die "anthropic-api-key is required when using '${STRATEGY}' strategy"
   fi
-  if [[ -z "${CLAUDE_GITHUB_TOKEN:-}" ]]; then
-    echo "::error::claude-github-token is required when using '${STRATEGY}' strategy"
-    exit 1
+  if [[ "${HAS_CLAUDE_GITHUB_TOKEN:-false}" != "true" ]]; then
+    die "claude-github-token is required when using '${STRATEGY}' strategy"
   fi
 fi
 
-echo "::notice::Dependabot update type: ${UPDATE_TYPE} (${SEMVER_LEVEL}) -> strategy: ${STRATEGY}"
+echo "::notice::Dependabot update level: ${SEMVER_LEVEL} -> strategy: ${STRATEGY}"
 
-echo "strategy=${STRATEGY}" >> "$GITHUB_OUTPUT"
-echo "update-type=${SEMVER_LEVEL}" >> "$GITHUB_OUTPUT"
+set_output "strategy" "$STRATEGY"
+set_output "update-type" "$SEMVER_LEVEL"

@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Test double for curl.  Serves the routes listed in $CURL_ROUTES
+# (url<TAB>status<TAB>body file); unknown URLs answer 404, status 000 fails.
+set -euo pipefail
+
+out="" url=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --output) out="$2"; shift 2 ;;
+    --write-out | --proto | --connect-timeout | --max-time | --retry | --max-filesize | -H) shift 2 ;;
+    -*) shift ;;
+    *) url="$1"; shift ;;
+  esac
+done
+
+status="404" body=""
+while IFS=$'\t' read -r route_url route_status route_body; do
+  if [[ "$route_url" == "$url" ]]; then
+    status="$route_status" body="$route_body"
+  fi
+done < "$CURL_ROUTES"
+
+[[ "$status" != "000" ]] || exit 7
+if [[ -n "$body" ]]; then cp "$body" "$out"; else echo '{"error":"Not found"}' > "$out"; fi
+printf '%s' "$status"
