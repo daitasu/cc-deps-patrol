@@ -128,6 +128,8 @@ attestation_file() { printf '%s/attestation-%s@%s' "$WORKDIR" "${1//\//%2F}" "$2
 # checks below are requested.
 prefetch() {
   local row name version prev
+  # The quoted script is expanded by the shell xargs starts, not by this one.
+  # shellcheck disable=SC2016
   while IFS= read -r row; do
     [[ -z "$row" ]] && continue
     name=$(jq -r '.name' <<< "$row")
